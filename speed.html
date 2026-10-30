@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Glass Breaker 3D</title>
+    <style>
+        body { margin:0; overflow:hidden; background:#000; font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; }
+        canvas { display:block; }
+        #ui { position:absolute; top:20px; left:20px; color:#fff; pointer-events:none; text-shadow:2px 2px 4px rgba(0,0,0,.8); }
+        #crosshair { position:absolute; top:50%; left:50%; width:16px; height:16px; transform:translate(-50%,-50%); pointer-events:none; border:2px solid rgba(255,255,255,.8); border-radius:50%; box-sizing:border-box; display:none; }
+        #crosshair::after { content:''; position:absolute; top:50%; left:50%; width:4px; height:4px; background:#fff; transform:translate(-50%,-50%); border-radius:50%; }
+        #instructions { position:absolute; top:0;left:0;width:100%;height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(0,0,0,.85); color:#fff; cursor:pointer; z-index:10; }
+        h1 { font-size:48px; margin-bottom:10px; color:#88ccff; }
+        p { font-size:20px; max-width:620px; text-align:center; line-height:1.6; }
+        .key { background:#333; padding:2px 8px; border-radius:4px; border:1px solid #555; font-weight:bold; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <h2>Speed: <span id="speed-display">10.0</span></h2>
+    <h2>Glass Broken: <span id="score-display">0</span></h2>
+    <h2>View: <span id="view-display">Third Person</span></h2>
+</div>
+<div id="crosshair"></div>
+
+<div id="instructions">
+    <h1>GLASS BREAKER</h1>
+    <p><strong>Click anywhere to start.</strong></p>
+    <p>Run into the glass panels to break them!<br>
+       Every hit makes you faster. Glass respawns elsewhere.<br><br>
+       <span class="key">W</span> <span class="key">A</span> <span class="key">S</span> <span class="key">D</span> — Move &nbsp;|&nbsp;
+       <span class="key">Space</span> — Jump &nbsp;|&nbsp;
+       <span class="key">V</span> — Toggle 1st/3rd Person<br>
+       Press <span class="key">ESC</span> to release the mouse and pause.</p>
+</div>
+
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// --- State ---
+let camera, scene, renderer, controls;
+let moveForward=false, moveBackward=false, moveLeft=false, moveRight=false;
+let canJump=false;
+let velocity = new THREE.Vector3();
+let direction = new THREE.Vector3();
+
+let speed = 10.0;
+const speedIncrease = 1.5;
+let score = 0;
+
+const glasses = [];
+const glassCooldowns = new Map();
+const COOLDOWN_MS = 1000;
+
+const numGlasses = 25;
+const arenaSize = 100;
+const clock = new THREE.Clock();
+
+let thirdPerson = true;
+let playerMesh;
+const thirdPersonOffset = new THREE.Vector3(0, 3.5, 7);
+
+const GRAVITY = 30;
+const JUMP_FORCE = 12;
+let verticalVelocity = 0;
+const PLAYER_HEIGHT = 2;
+
+const playerPosition = new THREE.Vector3(0, PLAYER_HEIGHT, 0);
+
+// VFX
+const shards = []; // active shard particles
+const flashLights = []; // temporary point lights
+
+// DOM
+const instructions = document.getElementById('instructions');
+const crosshair = document.getElementById('crosshair');
+const speedDisplay = document.getElementById('speed-display');
+const scoreDisplay = document.getElementById('score-display');
+const viewDisplay = document.getElementById('view-display');
+
+init();
+animate();
+
+function init() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x87ceeb);
+    scene.fog = new THREE.Fog(0x87ceeb, 40, 200);
+
+    camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 1000);
+    camera.position.copy(playerPosition);
+
+    renderer = new THREE.WebGLRenderer({ antialias:true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    controls = new PointerLockControls(camera, document.body);
+    instructions.addEventListener('click', () => controls.lock());
+
+    controls.addEventListener('lock', () => {
+        instructions.style.display = 'none';
+        crosshair.style.display = 'block';
+    });
+    controls.addEventListener('unlock', () => {
+        instructions.style.display = 'flex';
+        crosshair.style.display = 'none';
+        moveForward=moveBackward=moveLeft=moveRight=false;
+    });
+
+    scene.add(controls.getObject());
+
+    // Player capsule
+    const bodyGeo = new THREE.CapsuleGeometry(0.4, 1.2, 8, 16);
+    const bodyMat = new THREE.MeshStandardMaterial({ color:0xff5533, roughness:0.4 });
+    playerMesh = new THREE.Mesh(bodyGeo, bodyMat);
+    playerMesh.castShadow = true;
+    playerMesh.visible = thirdPerson;
+    scene.add(playerMesh);
+
+    // Keyboard
+    document.addEventListener('keydown', e => {
+        switch(e.code){
+            case 'KeyW': moveForward=true; break;
+            case 'KeyA': moveLeft=true; break;
+            case 'KeyS': moveBackward=true; break;
+            case 'KeyD': moveRight=true; break;
+            case 'Space':
+                if(canJump){ verticalVelocity=JUMP_FORCE; canJump=false; }
+                break;
+            case 'KeyV':
+                thirdPerson=!thirdPerson;
+                viewDisplay.innerText = thirdPerson?'Third Person':'First Person';
+                playerMesh.visible = thirdPerson;
+                break;
+        }
+    });
+    document.addEventListener('keyup', e => {
+        switch(e.code){
+            case 'KeyW': moveForward=false; break;
+            case 'KeyA': moveLeft=false; break;
+            case 'KeyS': moveBackward=false; break;
+            case 'KeyD': moveRight=false; break;
+        }
+    });
+
+    // Lighting (bright)
+    scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x556633, 1.0);
+    hemi.position.set(0,100,0);
+    scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight(0xffffff, 2.5);
+    sun.position.set(50,100,50);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048,2048);
+    sun.shadow.camera.near=1; sun.shadow.camera.far=300;
+    sun.shadow.camera.left=-120; sun.shadow.camera.right=120;
+    sun.shadow.camera.top=120; sun.shadow.camera.bottom=-120;
+    scene.add(sun);
+
+    const fill = new THREE.DirectionalLight(0xffffee, 1.0);
+    fill.position.set(-40,60,-40);
+    scene.add(fill);
+
+    // Floor
+    const floorMat = new THREE.MeshStandardMaterial({ color:0x55aa55, roughness:0.7 });
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(arenaSize*2, arenaSize*2), floorMat);
+    floor.rotation.x = -Math.PI/2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    const grid = new THREE.GridHelper(arenaSize*2, 50, 0x338833, 0x449944);
+    grid.position.y = 0.01;
+    scene.add(grid);
+
+    spawnGlasses();
+
+    addEventListener('resize', () => {
+        camera.aspect = innerWidth/innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+    });
+}
+
+function createGlassMaterial(){
+    return new THREE.MeshPhysicalMaterial({
+        color:0xaaddff, transparent:true, opacity:0.35,
+        roughness:0.05, metalness:0.1,
+        transmission:0.9, thickness:0.5,
+        side:THREE.DoubleSide
+    });
+}
+
+function spawnGlasses(){
+    const geo = new THREE.BoxGeometry(3, 4, 0.2);
+    for(let i=0;i<numGlasses;i++){
+        const m = new THREE.Mesh(geo, createGlassMaterial());
+        m.position.set((Math.random()-.5)*arenaSize*1.5, 2, (Math.random()-.5)*arenaSize*1.5);
+        m.rotation.y = Math.random()*Math.PI;
+        m.castShadow = true;
+        scene.add(m);
+        glasses.push(m);
+    }
+}
+
+function respawnGlass(g){
+    let tries=0;
+    do {
+        g.position.set((Math.random()-.5)*arenaSize*1.5, 2, (Math.random()-.5)*arenaSize*1.5);
+        g.rotation.y = Math.random()*Math.PI;
+        tries++;
+    } while(g.position.distanceTo(playerPosition)<12 && tries<20);
+}
+
+// --- VFX: Glass Shatter ---
+function spawnShards(position, quaternion){
+    const shardCount = 20;
+    const shardGeo = new THREE.PlaneGeometry(0.3, 0.3);
+    const shardMat = new THREE.MeshPhysicalMaterial({
+        color:0xccEEff, transparent:true, opacity:0.8,
+        roughness:0.1, metalness:0.0, side:THREE.DoubleSide
+    });
+
+    for(let i=0;i<shardCount;i++){
+        const shard = new THREE.Mesh(shardGeo, shardMat.clone());
+        shard.position.copy(position);
+        // Slight random offset from center
+        shard.position.x += (Math.random()-.5)*2;
+        shard.position.y += (Math.random()-.5)*3;
+        shard.position.z += (Math.random()-.5)*0.5;
+
+        // Random rotation
+        shard.rotation.set(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI);
+
+        // Random velocity outward
+        const vel = new THREE.Vector3(
+            (Math.random()-.5)*8,
+            Math.random()*6 + 2,
+            (Math.random()-.5)*8
+        );
+        // Apply glass panel orientation to velocity
+        vel.applyQuaternion(quaternion);
+
+        const angVel = new THREE.Vector3(
+            (Math.random()-.5)*10,
+            (Math.random()-.5)*10,
+            (Math.random()-.5)*10
+        );
+
+        const scale = 0.5 + Math.random()*1.0;
+        shard.scale.set(scale, scale, scale);
+
+        scene.add(shard);
+        shards.push({ mesh:shard, vel, angVel, life:1.2, maxLife:1.2 });
+    }
+
+    // Flash light
+    const flash = new THREE.PointLight(0xaaddff, 8, 12);
+    flash.position.copy(position);
+    scene.add(flash);
+    flashLights.push({ light:flash, life:0.3, maxLife:0.3 });
+}
+
+function updateShards(delta){
+    for(let i=shards.length-1; i>=0; i--){
+        const s = shards[i];
+        s.life -= delta;
+        if(s.life <= 0){
+            scene.remove(s.mesh);
+            s.mesh.material.dispose();
+            shards.splice(i,1);
+            continue;
+        }
+        // Gravity
+        s.vel.y -= 20 * delta;
+        s.mesh.position.addScaledVector(s.vel, delta);
+        // Tumble
+        s.mesh.rotation.x += s.angVel.x * delta;
+        s.mesh.rotation.y += s.angVel.y * delta;
+        s.mesh.rotation.z += s.angVel.z * delta;
+        // Fade
+        const t = s.life / s.maxLife;
+        s.mesh.material.opacity = t * 0.8;
+    }
+    // Flash lights
+    for(let i=flashLights.length-1; i>=0; i--){
+        const f = flashLights[i];
+        f.life -= delta;
+        if(f.life <= 0){
+            scene.remove(f.light);
+            flashLights.splice(i,1);
+            continue;
+        }
+        f.light.intensity = 8 * (f.life / f.maxLife);
+    }
+}
+
+// --- Collision ---
+function checkCollisions(){
+    const origin = playerPosition.clone();
+    const fwd = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+    const dirs = [
+        fwd,
+        fwd.clone().negate(),
+        new THREE.Vector3(-1,0,0).applyQuaternion(camera.quaternion),
+        new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion)
+    ];
+    const rc = new THREE.Raycaster();
+
+    for(const dir of dirs){
+        rc.set(origin, dir.normalize());
+        const hits = rc.intersectObjects(glasses);
+        if(hits.length>0 && hits[0].distance<1.8){
+            const g = hits[0].object;
+            const now = performance.now();
+            const last = glassCooldowns.get(g.uuid)||0;
+            if(now - last > COOLDOWN_MS){
+                glassCooldowns.set(g.uuid, now);
+                speed += speedIncrease;
+                speedDisplay.innerText = speed.toFixed(1);
+                score++;
+                scoreDisplay.innerText = score;
+
+                // VFX
+                spawnShards(g.position.clone(), g.quaternion.clone());
+
+                // Flash the panel then respawn
+                g.material.color.setHex(0xff3333);
+                g.material.opacity = 0.9;
+                setTimeout(()=>{
+                    g.material.color.setHex(0xaaddff);
+                    g.material.opacity = 0.35;
+                    respawnGlass(g);
+                }, 120);
+            }
+        }
+    }
+}
+
+// --- Main Loop ---
+function animate(){
+    requestAnimationFrame(animate);
+    const delta = Math.min(clock.getDelta(), 0.05);
+
+    if(controls.isLocked){
+        // Friction
+        velocity.x -= velocity.x*10*delta;
+        velocity.z -= velocity.z*10*delta;
+
+        direction.z = Number(moveForward)-Number(moveBackward);
+        direction.x = Number(moveRight)-Number(moveLeft);
+        if(direction.lengthSq()>0) direction.normalize();
+
+        if(moveForward||moveBackward) velocity.z -= direction.z*speed*10*delta;
+        if(moveLeft||moveRight) velocity.x -= direction.x*speed*10*delta;
+
+        // Reset camera to player position before movement
+        camera.position.copy(playerPosition);
+
+        controls.moveRight(-velocity.x*delta);
+        controls.moveForward(-velocity.z*delta);
+
+        // Save new position
+        playerPosition.copy(camera.position);
+
+        // Gravity
+        verticalVelocity -= GRAVITY*delta;
+        playerPosition.y += verticalVelocity*delta;
+        if(playerPosition.y <= PLAYER_HEIGHT){
+            playerPosition.y = PLAYER_HEIGHT;
+            verticalVelocity = 0;
+            canJump = true;
+        }
+
+        // Bounds
+        playerPosition.x = THREE.MathUtils.clamp(playerPosition.x, -arenaSize, arenaSize);
+        playerPosition.z = THREE.MathUtils.clamp(playerPosition.z, -arenaSize, arenaSize);
+
+        // Player mesh
+        playerMesh.position.set(playerPosition.x, playerPosition.y-0.6, playerPosition.z);
+        const fwd2 = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+        playerMesh.rotation.y = Math.atan2(-fwd2.x, -fwd2.z);
+
+        // Camera placement (NO lookAt – just translate)
+        if(thirdPerson){
+            const offset = thirdPersonOffset.clone().applyQuaternion(camera.quaternion);
+            camera.position.copy(playerPosition).add(offset);
+            // Camera keeps its rotation from PointerLockControls – no lookAt needed
+        } else {
+            camera.position.copy(playerPosition);
+        }
+
+        checkCollisions();
+    }
+
+    // Update VFX regardless of lock state so shards finish animating
+    updateShards(delta);
+
+    renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
